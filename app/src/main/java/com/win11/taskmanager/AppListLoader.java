@@ -149,8 +149,7 @@ public final class AppListLoader {
             StorageStatsManager ssm = (StorageStatsManager) c.getSystemService(Context.STORAGE_STATS_SERVICE);
             if (ssm == null) return;
             UUID uuid = getPrimaryUuid(c);
-            int userId = (int) (android.os.Process.myUid() / 100000);
-            StorageStats ss = ssm.queryStatsForPackage(uuid, info.packageName, userId);
+            StorageStats ss = ssm.queryStatsForPackage(uuid, info.packageName, android.os.Process.myUserHandle());
             info.dataBytes = ss.getDataBytes();
             info.cacheBytes = ss.getCacheBytes();
             info.totalBytes = ss.getAppBytes() + ss.getDataBytes() + ss.getCacheBytes();
