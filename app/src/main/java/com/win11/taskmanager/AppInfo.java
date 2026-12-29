@@ -18,6 +18,8 @@ public class AppInfo {
     public long fgTimeMs = 0;
     public long rssKb = 0;
     public boolean runningInRoot = false;
+    public boolean runningShizuku = false;
+    public long shizukuRssKb = 0;
 
     public boolean hasRealSize() {
         return dataBytes >= 0;

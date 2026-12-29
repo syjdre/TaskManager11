@@ -7,6 +7,8 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.ServiceConnection;
+import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -15,9 +17,11 @@ import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.net.Uri;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
@@ -50,6 +54,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import rikka.shizuku.Shizuku;
 
 public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -78,6 +83,13 @@ public class MainActivity extends Activity {
     private long lastRootFetch = 0;
 
     private Button btnEndTask;
+    private Button shizukuChipBtn;
+    private ITmUserService shizukuService = null;
+    private boolean shizukuConnecting = false;
+    private boolean shizukuFetching = false;
+    private long lastShizukuFetch = 0;
+    private final Map<String, Long> shizukuRss = new HashMap<>();
+    private Shizuku.UserServiceArgs shizukuArgs;
     private Button barOpen, barStop, barInfo, barDel;
     private TextView mCpuVal, mMemVal, mFreeVal, mCountVal;
     private AppListAdapter procAdapter, bootAdapter, appsAdapter;
@@ -171,6 +183,8 @@ public class MainActivity extends Activity {
                 }
             });
         }
+
+        initShizuku();
     }
 
     private void buildNavRail(LinearLayout parent) {
@@ -238,6 +252,7 @@ public class MainActivity extends Activity {
         currentTab = idx;
         selectedPkg = null;
         btnEndTask = null;
+        shizukuChipBtn = null;
         barOpen = barStop = barInfo = barDel = null;
         coreBars = null;
         coreBarVals = null;
@@ -283,6 +298,12 @@ public class MainActivity extends Activity {
         if (currentTab == 3 && usageBanner != null) {
             usageBanner.setVisibility(Ui.hasUsagePermission(this) ? View.GONE : View.VISIBLE);
         }
+        try {
+            if (shizukuArgs != null && hasShizukuPermission() && shizukuService == null && !shizukuConnecting) {
+                bindShizukuServiceQuiet();
+            }
+        } catch (Throwable ignored) {}
+        updateShizukuChip();
     }
 
     @Override
@@ -294,6 +315,15 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         stopTicker();
+        try {
+            Shizuku.removeBinderReceivedListener(shizukuBinderReceivedListener);
+            Shizuku.removeBinderDeadListener(shizukuBinderDeadListener);
+            Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener);
+            if (shizukuArgs != null) {
+                Shizuku.unbindUserService(shizukuArgs, shizukuConn, false);
+            }
+        } catch (Throwable ignored) {}
+        shizukuService = null;
         io.shutdownNow();
         super.onDestroy();
     }
@@ -379,6 +409,9 @@ public class MainActivity extends Activity {
             Long kb = rootRss.get(a.packageName);
             a.rssKb = kb != null ? kb : 0;
             a.runningInRoot = rootMode && kb != null && kb > 0;
+            Long skb = shizukuRss.get(a.packageName);
+            a.shizukuRssKb = (skb != null ? skb : 0);
+            a.runningShizuku = (shizukuService != null && a.shizukuRssKb > 0);
         }
     }
 
@@ -450,15 +483,15 @@ public class MainActivity extends Activity {
         HorizontalScrollView chipScroll = new HorizontalScrollView(this);
         chipScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout chipRow = Ui.hbox(this);
-        final String[] flNames = {"Приложения", "Все пакеты", "Активные"};
+        final String[] flNames = {"Приложения", "Все пакеты", "Запущенные"};
         for (int i = 0; i < 3; i++) {
             final int f = i;
             Button ch = Ui.chip(this, flNames[i], processFilter == i, new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     processFilter = f;
-                    if (f == 2 && !rootMode && !Ui.hasUsagePermission(MainActivity.this)) {
-                        Ui.toast(MainActivity.this, "Для списка активных дайте доступ к истории использования или включите root");
+                    if (f == 2 && !rootMode && shizukuService == null && !Ui.hasUsagePermission(MainActivity.this)) {
+                        Ui.toast(MainActivity.this, "Для точного списка запущенных процессов подключите Shizuku (кнопка справа) — без root и без стирания данных");
                     }
                     selectTab(0);
                 }
@@ -477,6 +510,18 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-2, Ui.dp(this, 34));
         rp.setMargins(Ui.dp(this, 4), 0, 0, 0);
         chipRow.addView(rootBtn, rp);
+
+        shizukuChipBtn = Ui.chip(this, "Shizuku", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onShizukuButtonPressed();
+            }
+        });
+        LinearLayout.LayoutParams szp = new LinearLayout.LayoutParams(-2, Ui.dp(this, 34));
+        szp.setMargins(Ui.dp(this, 6), 0, 0, 0);
+        chipRow.addView(shizukuChipBtn, szp);
+        updateShizukuChip();
+
         chipScroll.addView(chipRow);
         pageBox.addView(chipScroll, Ui.margins(this, -1, 38, 0, 2, 0, 4));
 
@@ -507,6 +552,7 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 reloadApps();
                 if (rootMode) fetchRootRssAsync();
+                if (shizukuService != null) fetchShizukuRssAsync();
                 Ui.toast(MainActivity.this, "Обновляю список…");
             }
         });
@@ -563,6 +609,9 @@ public class MainActivity extends Activity {
         if (rootMode && System.currentTimeMillis() - lastRootFetch > 4000) {
             fetchRootRssAsync();
         }
+        if (shizukuService != null && System.currentTimeMillis() - lastShizukuFetch > 4000) {
+            fetchShizukuRssAsync();
+        }
     }
 
     private void applyProcessFilter() {
@@ -574,7 +623,10 @@ public class MainActivity extends Activity {
             boolean pass = false;
             if (processFilter == 0) pass = a.hasLauncher;
             else if (processFilter == 1) pass = true;
-            else pass = a.runningInRoot || (a.lastUsedMs > 0 && now - a.lastUsedMs < 15 * 60_000L);
+            else {
+                if (rootMode || shizukuService != null) pass = a.runningInRoot || a.runningShizuku;
+                else pass = a.runningInRoot || (a.lastUsedMs > 0 && now - a.lastUsedMs < 15 * 60_000L);
+            }
             if (!pass) continue;
             if (!q.isEmpty()) {
                 String l = a.label != null ? a.label.toLowerCase(Locale.getDefault()) : "";
@@ -582,11 +634,13 @@ public class MainActivity extends Activity {
             }
             out.add(a);
         }
-        if (rootMode && processFilter != 1) {
+        if ((rootMode || shizukuService != null) && processFilter != 1) {
             Collections.sort(out, new Comparator<AppInfo>() {
                 @Override
                 public int compare(AppInfo a, AppInfo b) {
-                    if (a.rssKb != b.rssKb) return Long.compare(b.rssKb, a.rssKb);
+                    long ma = a.runningInRoot ? a.rssKb : a.shizukuRssKb;
+                    long mb = b.runningInRoot ? b.rssKb : b.shizukuRssKb;
+                    if (ma != mb) return Long.compare(mb, ma);
                     return a.label.compareToIgnoreCase(b.label);
                 }
             });
@@ -909,13 +963,314 @@ public class MainActivity extends Activity {
             if (am != null) am.killBackgroundProcesses(a.packageName);
         } catch (Throwable ignored) {}
 
+        if (shizukuService != null) {
+            shizukuForceStop(a);
+            return;
+        }
+
         new AlertDialog.Builder(this)
                 .setTitle("Завершить «" + a.label + "»")
-                .setMessage("В Windows 11 процесс закрывается сразу. В Android 15 без root система защищает процессы других приложений.\n\nКак закрыть в 2 касания:\n1. Нажмите «Открыть «Остановить»» ниже.\n2. В открывшемся системном окне нажмите кнопку «Остановить».\n\nНастройки и данные приложения не удаляются.")
+                .setMessage("В Android 15 без дополнительных прав система защищает процессы других приложений.\n\n• За 2 касания: нажмите «Открыть «Остановить»» ниже и в системном окне нажмите «Остановить».\n• Чтобы закрывать в 1 касание прямо здесь — подключите Shizuku (без root и без стирания данных, кнопка рядом с фильтрами).\n\nНастройки и данные приложения не удаляются.")
                 .setPositiveButton("Открыть «Остановить»", (d, w) -> openAppSettings(a.packageName))
-                .setNeutralButton("Через root", (d, w) -> attemptRootStopOnce(a))
+                .setNeutralButton("Через Shizuku", (d, w) -> onShizukuButtonPressed())
                 .setNegativeButton("Отмена", null)
                 .show();
+    }
+
+    private void shizukuForceStop(final AppInfo a) {
+        final ITmUserService svc = shizukuService;
+        if (svc == null) return;
+        Ui.toast(this, "Завершаю «" + a.label + "»…");
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                String res = null;
+                try {
+                    res = svc.forceStop(a.packageName);
+                } catch (Throwable t) {
+                    res = "ERR:" + t.getMessage();
+                }
+                final String finalRes = res;
+                ui.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (finalRes != null && finalRes.startsWith("OK")) {
+                            Ui.toast(MainActivity.this, "✓ Завершено: " + a.label);
+                            shizukuRss.remove(a.packageName);
+                            a.shizukuRssKb = 0;
+                            a.runningShizuku = false;
+                            applyProcessFilter();
+                            ui.postDelayed(new Runnable() {
+                                @Override public void run() { fetchShizukuRssAsync(); }
+                            }, 900);
+                        } else {
+                            Ui.toast(MainActivity.this, "Не удалось завершить: " + (finalRes != null ? finalRes : "нет связи с Shizuku"));
+                            new AlertDialog.Builder(MainActivity.this)
+                                    .setTitle("Завершение «" + a.label + "»")
+                                    .setMessage("Служба Shizuku не смогла закрыть процесс или соединение прервалось. Можно закрыть через системную кнопку «Остановить».")
+                                    .setPositiveButton("Остановить в настройках", (d, w) -> openAppSettings(a.packageName))
+                                    .setNegativeButton("Закрыть", null)
+                                    .show();
+                        }
+                    }
+                }, 400);
+            }
+        });
+    }
+
+    private void initShizuku() {
+        try {
+            shizukuArgs = new Shizuku.UserServiceArgs(new ComponentName(this, TmUserService.class))
+                    .daemon(false)
+                    .processNameSuffix("shelld")
+                    .debuggable(false)
+                    .version(2);
+
+            Shizuku.addBinderReceivedListenerSticky(shizukuBinderReceivedListener);
+            Shizuku.addBinderDeadListener(shizukuBinderDeadListener);
+            Shizuku.addRequestPermissionResultListener(shizukuPermissionListener);
+
+            if (hasShizukuPermission()) {
+                bindShizukuServiceQuiet();
+            }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+    }
+
+    private boolean isShizukuRunning() {
+        try { return Shizuku.pingBinder(); } catch (Throwable t) { return false; }
+    }
+
+    private boolean hasShizukuPermission() {
+        try {
+            return Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private void bindShizukuServiceQuiet() {
+        if (shizukuService != null || shizukuConnecting || shizukuArgs == null || !hasShizukuPermission()) return;
+        shizukuConnecting = true;
+        try {
+            Shizuku.bindUserService(shizukuArgs, shizukuConn);
+        } catch (Throwable t) {
+            shizukuConnecting = false;
+            t.printStackTrace();
+        }
+    }
+
+    private final Shizuku.OnBinderReceivedListener shizukuBinderReceivedListener = new Shizuku.OnBinderReceivedListener() {
+        @Override
+        public void onBinderReceived() {
+            ui.post(new Runnable() {
+                @Override public void run() {
+                    updateShizukuChip();
+                    if (hasShizukuPermission()) bindShizukuServiceQuiet();
+                    if (currentTab == 4) selectTab(4);
+                }
+            });
+        }
+    };
+
+    private final Shizuku.OnBinderDeadListener shizukuBinderDeadListener = new Shizuku.OnBinderDeadListener() {
+        @Override
+        public void onBinderDead() {
+            ui.post(new Runnable() {
+                @Override public void run() {
+                    shizukuService = null;
+                    shizukuConnecting = false;
+                    clearShizukuRss();
+                    updateShizukuChip();
+                    if (currentTab == 0) applyProcessFilter();
+                    if (currentTab == 4) selectTab(4);
+                    Ui.toast(MainActivity.this, "Shizuku остановлен — работаю в обычном режиме");
+                }
+            });
+        }
+    };
+
+    private final Shizuku.OnRequestPermissionResultListener shizukuPermissionListener = new Shizuku.OnRequestPermissionResultListener() {
+        @Override
+        public void onRequestPermissionResult(int requestCode, int grantResult) {
+            ui.post(new Runnable() {
+                @Override public void run() {
+                    if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                        Ui.toast(MainActivity.this, "Разрешение получено — подключаю Shizuku…");
+                        bindShizukuServiceQuiet();
+                    } else {
+                        Ui.toast(MainActivity.this, "Разрешение Shizuku не предоставлено");
+                    }
+                    updateShizukuChip();
+                    if (currentTab == 4) selectTab(4);
+                }
+            });
+        }
+    };
+
+    private final ServiceConnection shizukuConn = new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder service) {
+            shizukuConnecting = false;
+            if (service != null && service.pingBinder()) {
+                shizukuService = ITmUserService.Stub.asInterface(service);
+                updateShizukuChip();
+                Ui.toast(MainActivity.this, "Shizuku активен: закрытие в 1 касание и реальная память процессов");
+                fetchShizukuRssAsync();
+            }
+            if (currentTab == 0) applyProcessFilter();
+            if (currentTab == 4) selectTab(4);
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            shizukuService = null;
+            shizukuConnecting = false;
+            clearShizukuRss();
+            updateShizukuChip();
+            if (currentTab == 0) applyProcessFilter();
+            if (currentTab == 4) selectTab(4);
+        }
+    };
+
+    private void clearShizukuRss() {
+        shizukuRss.clear();
+        for (AppInfo a : allApps) {
+            a.shizukuRssKb = 0;
+            a.runningShizuku = false;
+        }
+    }
+
+    private void updateShizukuChip() {
+        if (shizukuChipBtn == null) return;
+        boolean on = shizukuService != null;
+        shizukuChipBtn.setText(on ? "Shizuku: ВКЛ" : (isShizukuRunning() ? "Shizuku: разрешить" : "Shizuku"));
+        shizukuChipBtn.setTextColor(on ? Ui.GREEN : Ui.TEXT);
+        shizukuChipBtn.setBackground(on
+                ? Ui.strokeRound(this, Ui.ACCENT_BG, 6f, Ui.GREEN, 1f)
+                : Ui.round(this, Ui.CARD, 6f));
+    }
+
+    private void fetchShizukuRssAsync() {
+        if (shizukuService == null || shizukuFetching) return;
+        final ITmUserService svc = shizukuService;
+        shizukuFetching = true;
+        lastShizukuFetch = System.currentTimeMillis();
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                String raw = null;
+                try {
+                    raw = svc.getProcessesRss();
+                } catch (Throwable ignored) {}
+                final Map<String, Long> map = new HashMap<>();
+                if (raw != null) {
+                    String[] lines = raw.split("\n");
+                    for (String line : lines) {
+                        int bar = line.indexOf('|');
+                        if (bar <= 0) continue;
+                        try {
+                            long kb = Long.parseLong(line.substring(0, bar).trim());
+                            String pkg = line.substring(bar + 1).trim();
+                            Long prev = map.get(pkg);
+                            map.put(pkg, (prev == null ? 0 : prev) + kb);
+                        } catch (Exception ignored) {}
+                    }
+                }
+                final String rawFinal = raw;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        shizukuFetching = false;
+                        if (rawFinal == null) return;
+                        if (shizukuService != svc) return;
+                        shizukuRss.clear();
+                        shizukuRss.putAll(map);
+                        applyRootRssToApps();
+                        if (currentTab == 0) applyProcessFilter();
+                    }
+                });
+            }
+        });
+    }
+
+    private boolean isShizukuAppInstalled() {
+        try {
+            getPackageManager().getPackageInfo("moe.shizuku.privileged.api", 0);
+            return true;
+        } catch (Exception e) {
+            return getPackageManager().getLaunchIntentForPackage("moe.shizuku.privileged.api") != null;
+        }
+    }
+
+    private void openShizukuApp() {
+        try {
+            Intent i = getPackageManager().getLaunchIntentForPackage("moe.shizuku.privileged.api");
+            if (i != null) {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+            } else {
+                openShizukuDownload();
+            }
+        } catch (Exception e) {
+            openShizukuDownload();
+        }
+    }
+
+    private void openShizukuDownload() {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/RikkaApps/Shizuku/releases"));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            Ui.toast(this, "Открой в браузере: github.com/RikkaApps/Shizuku/releases");
+        }
+    }
+
+    private void onShizukuButtonPressed() {
+        if (shizukuService != null) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Shizuku подключён")
+                    .setMessage("Завершение задач работает сразу, в одно нажатие (как в Windows). Память процессов — реальная (ОЗУ), а не размер файлов.\n\nПрава можно отозвать в любой момент в приложении Shizuku. После перезагрузки телефона достаточно открыть Shizuku и нажать «Запустить».")
+                    .setPositiveButton("Обновить память", (d, w) -> fetchShizukuRssAsync())
+                    .setNeutralButton("Открыть Shizuku", (d, w) -> openShizukuApp())
+                    .setNegativeButton("Закрыть", null)
+                    .show();
+            return;
+        }
+
+        if (!isShizukuAppInstalled()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Установи Shizuku — без root и без сброса")
+                    .setMessage("Shizuku — официальный инструмент с открытым кодом. Он использует штатную «Беспроводную отладку» Android и даёт Диспетчеру задач права оболочки ADB:\n\n• НЕ стирает данные и НЕ трогает загрузчик.\n• Позволяет закрывать приложения в 1 нажатие прямо здесь.\n• Показывает реальную память запущенных процессов.\n\nСкачай официальный APK Shizuku (он лежит также на странице скачивания рядом с Диспетчером), установи его и вернись сюда.")
+                    .setPositiveButton("Скачать с GitHub", (d, w) -> openShizukuDownload())
+                    .setNegativeButton("Закрыть", null)
+                    .show();
+            return;
+        }
+
+        if (!isShizukuRunning()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Запуск Shizuku (без компьютера)")
+                    .setMessage("Делается один раз, данные не удаляются (около 2 минут):\n\n1. Нажми «Открыть Shizuku».\n2. В блоке «Запуск через беспроводную отладку» нажми «Сопряжение» и разреши перейти в настройки.\n3. В настройках включи «Беспроводную отладку» и нажми «Сопряжение устройства с кодом подтверждения».\n4. Опусти шторку уведомлений — введи 6-значный код в уведомлении Shizuku и нажми «Отправить» (или введи код в самом приложении Shizuku).\n5. Вернись в Shizuku и нажми кнопку «Запустить» (появится «Работает»).\n6. Вернись сюда и снова нажми кнопку Shizuku — разреши доступ.")
+                    .setPositiveButton("Открыть Shizuku", (d, w) -> openShizukuApp())
+                    .setNegativeButton("Позже", null)
+                    .show();
+            return;
+        }
+
+        if (!hasShizukuPermission()) {
+            try {
+                Shizuku.requestPermission(1001);
+                Ui.toast(this, "Нажми «Разрешить» во всплывающем окне Shizuku");
+            } catch (Throwable t) {
+                Ui.toast(this, "Не удалось запросить разрешение: " + t.getMessage());
+            }
+            return;
+        }
+
+        bindShizukuServiceQuiet();
+        Ui.toast(this, "Подключаюсь к Shizuku…");
     }
 
     private void attemptRootStopOnce(final AppInfo a) {
@@ -985,8 +1340,9 @@ public class MainActivity extends Activity {
         } else {
             sb.append("Размер данных/кэша: требуется доступ к статистике\n");
         }
-        if (a.runningInRoot) {
-            sb.append("\nПроцесс выполняется, память (RSS): ").append(Ui.fmtSize(a.rssKb * 1024)).append("\n");
+        if (a.runningInRoot || a.runningShizuku) {
+            long mkb = a.runningInRoot ? a.rssKb : a.shizukuRssKb;
+            sb.append("\nПроцесс выполняется, память ОЗУ (RSS): ").append(Ui.fmtSize(mkb * 1024)).append("\n");
         }
         if (a.lastUsedMs > 0) {
             sb.append("Последний запуск: ").append(Ui.timeAgo(a.lastUsedMs)).append("\n");
@@ -1340,6 +1696,29 @@ public class MainActivity extends Activity {
         specs.addView(upWrap);
         box.addView(specs, Ui.margins(this, -1, -2, 0, 10, 0, 0));
 
+        LinearLayout shCard = Ui.card(this);
+        boolean szOn = shizukuService != null;
+        shCard.addView(Ui.tv(this, "Shizuku — права ADB без root и без сброса", 14f, Ui.TEXT, true));
+        String szStatus = szOn ? "Подключён — закрытие в 1 касание и реальная память процессов активны"
+                : (isShizukuRunning() ? "Служба Shizuku запущена — осталось выдать разрешение" : "Не подключён");
+        TextView szSt = Ui.tv(this, szStatus, 12f, szOn ? Ui.GREEN : (isShizukuRunning() ? Ui.YELLOW : Ui.SUB), true);
+        szSt.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 6));
+        shCard.addView(szSt);
+        TextView szDesc = Ui.tv(this, "Shizuku использует официальную «Беспроводную отладку» Android 15. Он не стирает данные, не разблокирует загрузчик и не меняет прошивку, а запущенные права полностью отключаются перезагрузкой телефона или выключением беспроводной отладки.", 11.5f, Ui.SUB, false);
+        szDesc.setPadding(0, 0, 0, Ui.dp(this, 10));
+        shCard.addView(szDesc);
+        LinearLayout szBtns = Ui.hbox(this);
+        Button szMainBtn = Ui.btn(this, szOn ? "Статус Shizuku" : "Подключить Shizuku", !szOn, new View.OnClickListener() {
+            @Override public void onClick(View v) { onShizukuButtonPressed(); }
+        });
+        Button szOpenBtn = Ui.btn(this, "Открыть Shizuku", false, new View.OnClickListener() {
+            @Override public void onClick(View v) { openShizukuApp(); }
+        });
+        szBtns.addView(szMainBtn, Ui.weightMargins(1f, this, 40, 0, 0, 3, 0));
+        szBtns.addView(szOpenBtn, Ui.weightMargins(1f, this, 40, 3, 0, 0, 0));
+        shCard.addView(szBtns);
+        box.addView(shCard, Ui.margins(this, -1, -2, 0, 10, 0, 10));
+
         LinearLayout rootCard = Ui.card(this);
         rootCard.addView(Ui.tv(this, "Режим root (su)", 14f, Ui.TEXT, true));
         TextView st = Ui.tv(this, rootMode ? "Включён — реальная память процессов и прямое завершение" : "Выключен — используются безопасные системные действия Android",
@@ -1453,11 +1832,18 @@ public class MainActivity extends Activity {
 
             if (mode == 0) {
                 h.sub.setText(a.packageName);
-                if (a.runningInRoot) {
-                    h.val.setText(Ui.fmtSize(a.rssKb * 1024));
+                boolean running = a.runningInRoot || a.runningShizuku;
+                long memKb = a.runningInRoot ? a.rssKb : a.shizukuRssKb;
+                if (running) {
+                    h.val.setText(Ui.fmtSize(memKb * 1024));
                     h.val.setTextColor(Ui.GREEN);
-                    h.valSub.setText("выполняется");
+                    h.valSub.setText("работает · ОЗУ");
                     h.valSub.setTextColor(Ui.GREEN);
+                } else if (rootMode || shizukuService != null) {
+                    h.val.setText("—");
+                    h.val.setTextColor(Ui.SUB);
+                    h.valSub.setText("не запущено");
+                    h.valSub.setTextColor(Ui.SUB);
                 } else {
                     h.val.setText(Ui.fmtSize(a.totalBytes));
                     h.val.setTextColor(Ui.TEXT);
