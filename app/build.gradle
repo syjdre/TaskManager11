@@ -6,6 +6,10 @@ android {
     namespace 'com.win11.taskmanager'
     compileSdk 35
 
+    buildFeatures {
+        aidl true
+    }
+
     defaultConfig {
         applicationId "com.win11.taskmanager"
         minSdk 26
